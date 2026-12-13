@@ -5,6 +5,7 @@
 const int BLOCK_SIZE = 32;
 const int SPP = 4096;
 const short MAX_PTR_COUNT = 64;
+const int MAX_DEPTH = 64;
 
 // rendering
 const float MIN_WAVELENGTH_NM = 360;

@@ -12,15 +12,15 @@
 #include <io.hpp>
 #include <wavelength.hpp>
 #include <light.hpp>
-
+#include <sdf.hpp>
 
 // temp tracking of number of lights in scene (including sun)
 // will transfer this to some better place soon
 const float number_of_lights = SUN_ENABLED ? 2 : 1;
 
-// dont know if this is bad
 struct Scene {
     GPUBVHManager manager;
+    SDF sdf;
 };
 
 struct Renderer {
@@ -577,6 +577,7 @@ Renderer* renderer_create(int w, int h) {
     r->block = dim3(BLOCK_SIZE, BLOCK_SIZE);
     r->grid  = dim3((w + BLOCK_SIZE-1) / BLOCK_SIZE, (h + BLOCK_SIZE-1) / BLOCK_SIZE);
     HIP_CHECK(hipMalloc(&r->d_img, size_t(w) * h * 3));
+    r->scene.sdf.upload<sdTorus, normalTorus>(TorusParams{2.5f, 0.5f});
     return r;
 }
 
