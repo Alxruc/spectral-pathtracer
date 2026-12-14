@@ -1,6 +1,5 @@
 #include <hip/hip_runtime.h>
 
-#include <complex>
 #include <gpu_ds.hpp>
 #include <geometry.hpp>
 #include <iterator>
@@ -37,6 +36,9 @@ struct Renderer {
     PathState* d_paths; // everything else that path needs between kernel launches
     Hit* d_hits;
     float3* d_accum; // accumulated radiance for final color calc
+    int* d_aliveCount;
+    int* d_queue;
+    int* d_queueSpare;
     dim3 block, grid;
     int width, height;
     Scene scene;
@@ -312,12 +314,11 @@ __global__ void accumulateRadiance(PathState* paths, float3* accum, int width, i
 }
 
 
-__global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH bvh, int width, int height) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= width || py >= height) return;
+__global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH bvh, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
 
-    int idx = py * width + px;
+    int idx = queue[slot];
     if (!paths[idx].alive) return; 
 
     Hit h = hits[idx];
@@ -566,12 +567,11 @@ __global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH
 }
 
 __global__ void intersectMeshes(const Ray* rays, const PathState* paths, Hit* hits,
-                                DeviceBVH bvh, int width, int height) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= width || py >= height) return;
+                                DeviceBVH bvh, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
 
-    int idx = py * width + px;
+    int idx = queue[slot];
     if (!paths[idx].alive) return;   // path already ended, nothing to trace
 
     Hit h;
@@ -579,8 +579,16 @@ __global__ void intersectMeshes(const Ray* rays, const PathState* paths, Hit* hi
     hits[idx] = h;
 }
 
+__global__ void compactQueue(const PathState* paths, const int* in, int inCount, int* out, int* outCount) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= inCount) return;
 
-__global__ void generatePrimaryRays(Ray* rays, PathState* paths, int width, int height, int sampleIdx) {
+    int idx = in[slot];
+    if (paths[idx].alive) out[atomicAdd(outCount, 1)] = idx;
+}
+
+
+__global__ void generatePrimaryRays(Ray* rays, PathState* paths, int* queue, int width, int height, int sampleIdx) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= width || py >= height) return;
@@ -615,6 +623,7 @@ __global__ void generatePrimaryRays(Ray* rays, PathState* paths, int width, int 
 
     rays[idx]  = ray;
     paths[idx] = path;
+    queue[idx] = idx;
 }
 
 __global__ void createImage(unsigned char* img, float3* accum, int width, int height, int spp) {
@@ -663,6 +672,9 @@ Renderer* renderer_create(int w, int h) {
     HIP_CHECK(hipMalloc(&r->d_paths, size_t(w) * h * sizeof(PathState)));
     HIP_CHECK(hipMalloc(&r->d_hits, size_t(w) * h * sizeof(Hit)));
     HIP_CHECK(hipMalloc(&r->d_accum, size_t(w) * h * sizeof(float3)));
+    HIP_CHECK(hipMalloc(&r->d_aliveCount, sizeof(int)));
+    HIP_CHECK(hipMalloc(&r->d_queue, size_t(w) * h * sizeof(int)));
+    HIP_CHECK(hipMalloc(&r->d_queueSpare, size_t(w) * h * sizeof(int)));
     r->scene.sdf.upload<sdTorus, normalTorus>(TorusParams{2.5f, 0.5f});
     return r;
 }
@@ -673,26 +685,55 @@ void renderer_destroy(Renderer* r) {
     HIP_CHECK(hipFree(r->d_paths));
     HIP_CHECK(hipFree(r->d_hits));
     HIP_CHECK(hipFree(r->d_accum))
+    HIP_CHECK(hipFree(r->d_aliveCount));
+    HIP_CHECK(hipFree(r->d_queue));
+    HIP_CHECK(hipFree(r->d_queueSpare));
     delete r;
+}
+
+const int QUEUE_BLOCK = 256;
+
+static dim3 queueGrid(int count) {
+    return dim3((count + QUEUE_BLOCK - 1) / QUEUE_BLOCK);
+}
+
+static bool compactAfter(int bounce) {
+    return bounce == 1 || bounce == 4 || bounce == 16;
+}
+
+static int compactLivePaths(Renderer* r, int*& queue, int*& spare, int count) {
+    int alive = 0;
+    HIP_CHECK(hipMemset(r->d_aliveCount, 0, sizeof(int)));
+    hipLaunchKernelGGL(compactQueue, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+        r->d_paths, queue, count, spare, r->d_aliveCount);
+    HIP_CHECK(hipMemcpy(&alive, r->d_aliveCount, sizeof(int), hipMemcpyDeviceToHost));
+    std::swap(queue, spare);
+    return alive;
 }
 
 void render(Renderer* r, std::vector<unsigned char> &pixels) {
     HIP_CHECK(hipMemset(r->d_accum, 0, size_t(r->width) * r->height * sizeof(float3)));
     for (int s = 0; s < SPP; s++) {
+        int* queue = r->d_queue;
+        int* spare = r->d_queueSpare;
+        int count = r->width * r->height;
+
         // fresh camera ray + path state per pixel
         hipLaunchKernelGGL(generatePrimaryRays, r->grid, r->block, 0, 0,
-            r->d_rays, r->d_paths, r->width, r->height, s);
+            r->d_rays, r->d_paths, queue, r->width, r->height, s);
 
-        for (int bounce = 0; bounce < MAX_DEPTH; bounce++) {
+        for (int bounce = 0; bounce < MAX_DEPTH && count > 0; bounce++) {
             // intersect triangle
-            hipLaunchKernelGGL(intersectMeshes, r->grid, r->block, 0, 0,
-                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, r->width, r->height);
+            hipLaunchKernelGGL(intersectMeshes, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, queue, count);
 
             // TODO intersect SDF
 
             // shade and bounce __global__ void shadeAndBounce(Ray* rays, const PathState* paths, Hit* hits, const DeviceBVH& bvh) {
-            hipLaunchKernelGGL(shadeAndBounce, r->grid, r->block, 0, 0,
-                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, r->width, r->height);
+            hipLaunchKernelGGL(shadeAndBounce, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, queue, count);
+
+            if (compactAfter(bounce)) count = compactLivePaths(r, queue, spare, count);
         }
 
         // add this sample's radiance (as XYZ) into the sum buffer

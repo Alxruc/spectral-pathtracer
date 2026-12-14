@@ -11,7 +11,6 @@ void renderer_destroy(Renderer* r);
 
 void build_bvh(Renderer* r);
 
-void render(Renderer* r, std::vector<unsigned char> &pixels);          // split version (in progress)
-void renderMegakernel(Renderer* r, std::vector<unsigned char> &pixels); // original single kernel
+void render(Renderer* r, std::vector<unsigned char> &pixels);
 
 #endif
