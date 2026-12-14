@@ -40,7 +40,7 @@ struct Ray {
 };
 
 // naive index were our BVH is just -1, breaks as soon as we have more stuff but fine for prototype
-struct Hit    { float t; float3 p; float3 n; bool front_face; const Material* mat; int obj_idx; Triangle tri; };
+struct Hit    { float t; float3 p; float3 n; bool front_face; Material mat; int obj_idx; Triangle tri; };
 
 struct Sphere { float3 center; float radius; Material mat; };
 
