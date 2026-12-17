@@ -6,7 +6,8 @@
 #include <constants.hpp>
 
 __host__ __device__ inline float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-__host__ __device__ inline float3 normalize(float3 a) { return a / sqrtf(dot(a, a)); }
+__host__ inline float3 normalize(float3 a) { return a / sqrtf(dot(a, a)); }
+__device__ inline float3 normalize(float3 a) { return a * rsqrtf(dot(a, a)); } // rsqrtf should be faster but only exists on device so cpu needs the other one
 __host__ __device__ inline float3 cross(float3 a, float3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 
 // two unit vectors s, t perpendicular to the unit vector n and to each other
@@ -29,6 +30,11 @@ __host__ __device__ inline float length_sq(const float3 a) {
     return a.x * a.x + a.y * a.y + a.z * a.z;
 }
 
+// GLSL mod() uses floored division (not C's truncated fmodf)
+__host__ __device__ inline float glslMod(float x, float y) {
+    return x - y * floorf(x / y);
+}
+
 struct Triangle {
     float3 a, b, c;
     float3 normal;
@@ -40,7 +46,7 @@ struct Ray {
 };
 
 // naive index were our BVH is just -1, breaks as soon as we have more stuff but fine for prototype
-struct Hit    { float t; float3 p; float3 n; bool front_face; const Material* mat; int obj_idx; Triangle tri; };
+struct Hit    { float t; float3 p; float3 n; bool front_face; Material mat; int obj_idx; Triangle tri; };
 
 struct Sphere { float3 center; float radius; Material mat; };
 

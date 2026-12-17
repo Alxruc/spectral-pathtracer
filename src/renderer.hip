@@ -1,6 +1,5 @@
 #include <hip/hip_runtime.h>
 
-#include <complex>
 #include <gpu_ds.hpp>
 #include <geometry.hpp>
 #include <iterator>
@@ -12,19 +11,35 @@
 #include <io.hpp>
 #include <wavelength.hpp>
 #include <light.hpp>
-
+#include <sdf.hpp>
+#include <raymarching.hpp>
 
 // temp tracking of number of lights in scene (including sun)
 // will transfer this to some better place soon
 const float number_of_lights = SUN_ENABLED ? 2 : 1;
 
-// dont know if this is bad
 struct Scene {
     GPUBVHManager manager;
+    SDF sdf;
+};
+
+struct PathState {
+    float4 lamdas;      // hero wavelength (x) + 3 supports, fixed for the whole path
+    float4 throughput;
+    float4 radiance;
+    RNG rng;            // carried across bounces AND samples, like the megakernel's rng
+    bool alive;         // false once the path has ended (the megakernel's `break`)
 };
 
 struct Renderer {
     unsigned char* d_img;
+    Ray* d_rays;        // current ray of every pixel's path
+    PathState* d_paths; // everything else that path needs between kernel launches
+    Hit* d_hits;
+    float3* d_accum; // accumulated radiance for final color calc
+    int* d_aliveCount;
+    int* d_queue;
+    int* d_queueSpare;
     dim3 block, grid;
     int width, height;
     Scene scene;
@@ -53,10 +68,10 @@ __device__ bool hitScene(const DeviceBVH& bvh, const Ray& r, Hit& h)
         h.p = r.origin + t * r.dir; // exact surface point, offsetRayOrigin handles acne when spawning
         h.obj_idx = bvh.getObjectIdx(global_triangle_idx);
         switch (h.obj_idx) {
-            case 0:  h.mat = &bvh.glass;      break; // spot
-            case 1:  h.mat = &bvh.lambertian; break; // floor
-            case 2:  h.mat = &bvh.emissive;      break; // prism
-            default: h.mat = &bvh.emissive;   break; // light
+            case 0:  h.mat = bvh.glass;      break; // spot
+            case 1:  h.mat = bvh.lambertian; break; // floor
+            case 2:  h.mat = bvh.emissive;      break; // prism
+            default: h.mat = bvh.emissive;   break; // light
         }
         h.tri = bvh.tris[global_triangle_idx];
     }
@@ -68,21 +83,19 @@ __device__ bool hitScene(const DeviceBVH& bvh, const Ray& r, Hit& h)
 // it just left lies behind the ray and can't be hit again (works for either sign of n)
 __device__ float3 offsetRayOrigin(float3 p, float3 n, float3 dir)
 {
-    const float RAY_OFFSET = 1e-4f;
-    return dot(dir, n) > 0.0f ? p + RAY_OFFSET * n : p - RAY_OFFSET * n;
+    const float offset = 2.0f * SURFACE_EPSILON;
+    return dot(dir, n) > 0.0f ? p + offset * n : p - offset * n;
 }
 
 
 __device__ float skyRadiance(float3 dir, float lamda) {
-    float3 d = normalize(dir);
-    float s = 0.5f * (d.y + 1.0f);
+    float s = 0.5f * (dir.y + 1.0f);
     float radiance = (1.0f - s) * 1.0f + s * 0.7f;
     return radiance * powf(NORMALIZATION_WAVELENGTH_NM / lamda, 4.0); // 550nm as baseline as human eye
 }
 
 __device__ float4 skyRadiance(float3 dir, float4 lambdas) {
-    float3 d = normalize(dir);
-    float s = 0.5f * (d.y + 1.0f);
+    float s = 0.5f * (dir.y + 1.0f);
     float base_radiance = (1.0f - s) * 1.0f + s * 0.7f;
 
     base_radiance *= 0.25f;
@@ -178,7 +191,7 @@ __device__ SeedPath traceSeedPath(Ray shadow_ray, const Light& light, const Devi
         }
 
         // missed the area light, hit something opaque (other lights too), or more glass than the walk can solve
-        if (!did_hit || shadow_hit.mat->type != MatType::Dielectric || seed.count == MAX_SPECULAR_BOUNCES) {
+        if (!did_hit || shadow_hit.mat.type != MatType::Dielectric || seed.count == MAX_SPECULAR_BOUNCES) {
             seed.outcome = SeedOutcome::Blocked;
             return seed;
         }
@@ -266,231 +279,21 @@ __device__ bool segmentReaches(const DeviceBVH& bvh, float3 from, float3 to, int
     return dot(diff, diff) < 1e-6f;
 }
 
-__device__ float3 traceRadiance(Ray ray, RNG& rng, const DeviceBVH& bvh)
-{
-    float4 lamdas = sampleHeroWavelength(rng);
-    float4 radiance = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 throughput = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+__device__ float clamp(float d, float min, float max) {
+  const float t = d < min ? min : d;
+  return t > max ? max : t;
+}
 
-    const float prev_brdf_density = 1 / TWO_PI; // because we sample a constant hemisphere for bounces this is constant for now
-    for (int depth = 0; depth < 64; depth++) {
-        Hit h;
-        if (!hitScene(bvh, ray, h)) {
-            if(SUN_ENABLED) {
-                float w = 1;
-                if (ray.prev_was_diffuse) {
-                    float light_density = light_pdf(ray.dir);
-                    // if light_density = 0, then w = 1 so our radiance doesnt get affected
-                    w = prev_brdf_density / (prev_brdf_density + light_density / number_of_lights);
-                }
-                float4 sky_rad = skyRadiance(ray.dir, lamdas);
-                radiance += throughput * sky_rad * w;
-            }
-            break;
-        }
-        float3 d;
-        // we hit glass
-        if (h.mat->type == MatType::Dielectric) {
-            // when dispersing we let go of the hero wavelength idea
-            // since all different wavelengths take different paths here
-            // we just focus on the hero
-            float ior = cauchy(lamdas.x);
-            // if we hit the front face, we are entering the glass, if not we are leaving the glass
-            // eta = n_from / n_to
-            float eta = h.front_face ? 1.0 / ior : ior;
+__global__ void accumulateRadiance(PathState* paths, float3* accum, int width, int height) {
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= width || py >= height) return;
 
-            float3  unit = normalize(ray.dir);
-            float cos_t = fminf(dot(-1.0f * unit, h.n), 1.0f);
-            float sin_t = sqrtf(1.0f - cos_t * cos_t);
-
-            bool tir = eta * sin_t > 1;
-
-            if(tir || schlick(cos_t, eta) > rng.next()) {
-                d = reflect(unit, h.n);
-            }
-            else {
-                d = refract(unit, h.n, eta);
-            }
-            throughput *= h.mat->dielectric.albedo;
-            ray.prev_was_diffuse = false;
-        }
-        // we hit metal
-        else if (h.mat->type == MatType::Metal) {
-            float n = getRefractiveIndex(h.mat->metal.metal, lamdas.x);
-            float k = getExtinctionIndex(h.mat->metal.metal, lamdas.x);
-            float r_0 = (powf(n-1, 2) + powf(k, 2)) / (powf(n+1, 2) + powf(k,2));
-
-            float3  unit = normalize(ray.dir);
-            float cos_t = fminf(dot(-1.0f * unit, h.n), 1.0f);
-            float reflectance = r_0 + (1-r_0) * powf((1-cos_t), 5);
-
-            d = reflect(unit, h.n) + (h.mat->metal.roughness * sampleSphere(rng));
-            throughput *= reflectance;
-            ray.prev_was_diffuse = false;
-        }
-        else if (h.mat->type == MatType::Emissive) {
-            float cos_l = dot(h.n, -ray.dir);
-            if (h.front_face) { // only the emitting side
-                // Convert the mesh's area PDF to solid angle measure for this bounce hit
-                float pdf_light_sa = h.mat->emissive.pdf_area * (h.t * h.t) / cos_l;
-                
-                // Balance heuristic against the BSDF PDF that sampled this bounce ray
-                float mis_weight = 1;
-                if (ray.prev_was_diffuse) {
-                    mis_weight = prev_brdf_density / (prev_brdf_density + pdf_light_sa / number_of_lights);
-                }
-                
-                radiance += throughput * emittedRadiance(h.mat->emissive, lamdas) * mis_weight;  
-            }
-            break;
-        }
-        // we hit other materials
-        else {
-            Light light = randomLight(rng, number_of_lights, bvh);
-            float3 l = lightDirFrom(light, h.p);
-            Ray light_block_ray = {offsetRayOrigin(h.p, h.n, l), l, false};
-            float n_dot_l = dot(l, h.n);
-            SeedPath seed = traceSeedPath(light_block_ray, light, bvh);
-            bool reached = seed.outcome == SeedOutcome::Reached;
-
-            // nothing in the way: regular NEE
-            if (reached && seed.count == 0 && n_dot_l > 0) {
-                float pdf_light_sa = lightPdfSolidAngle(light, h.p);
-                if (pdf_light_sa > 0.0f) { // 0 = we see the back of an area light
-                    float mis_weight = 1.0f / (pdf_light_sa / number_of_lights + prev_brdf_density);
-
-                    radiance += throughput
-                              * (h.mat->lambertian.albedo / PI)
-                              * lightRadiance(light, lamdas)
-                              * n_dot_l
-                              * mis_weight;
-                }
-            }
-            // only glass, we do MNEE seed.v[0 .. seed.count) is the straight line seed
-            else if (reached && seed.count > 1) {
-                float ior = cauchy(lamdas.x);
-                SeedPath path = seed; // the walk along points, seed is starting guess
-                bool converged = false;
-                float errors[MNEE_DIM] = {};
-
-                // Newton loop
-                for(int i = 0; i < MNEE_MAX_ITERATIONS; i++) {
-                    getGlassErrors(ior, h.p, light, path, errors);
-                    bool done = true;
-                    for(int j = 0; j < 2 * path.count; j++) {
-                        if(fabsf(errors[j]) > MNEE_TOLERANCE) {
-                            done = false;
-                            break;
-                        }
-                    }
-                    if(done) {
-                        converged = true;
-                        break;
-                    }
-                
-                    float J[MNEE_DIM][MNEE_DIM] = {};
-                    glassErrorJacobian(ior, h.p, light, path, J, errors);
-                    float step[MNEE_DIM] = {};
-
-                    float flipped[MNEE_DIM] = {};
-                    for (int e = 0; e < MNEE_DIM; e++) {
-                        flipped[e] = -errors[e];
-                    }
-                    if(!solve4(J, flipped, 2 * path.count, step)) break;
-
-                    for(int p = 0; p < path.count; p++) {
-                        Triangle triangle = path.v[p].tri;
-                        float3 s,t;
-                        tangentFrame(triangle.normal, s, t);
-                        float3 adjusted = path.v[p].p + step[2*p] * s + step[2*p + 1] * t;
-                        path.v[p].p = projectOntoPlane(triangle.normal, triangle.a, adjusted);
-                    }
-
-                }
-
-                if(converged) {
-                    const float3 x1 = path.v[0].p;
-                    const float3 x2 = path.v[1].p;
-                    const float3 n1 = path.v[0].tri.normal;
-                    const float3 n2 = path.v[1].tri.normal;
-
-                    // light really arrives along x_b to x1, not along l
-                    float3 to_x1 = normalize(x1 - h.p);
-                    float cos_b = dot(to_x1, h.n);
-
-                    // the bent path must exist in the scene so ground hit to x1, x1 to x2, and x2 to the light    
-                    bool valid = cos_b > 0
-                        && segmentReaches(bvh, offsetRayOrigin(h.p, h.n, to_x1), x1, path.v[0].obj_idx)
-                        && segmentReaches(bvh, offsetRayOrigin(x1, n1, x2 - x1), x2, path.v[1].obj_idx);
-
-                    float3 x2_to_l;
-                        if(light.kind == LightType::Area) {
-                            x2_to_l = light.area.p - x2;
-                        } else {
-                            x2_to_l = l; // sun light just dir towards the sun
-                        }
-
-                    Hit escape_hit;
-                    bool did_hit = hitScene(bvh, Ray{offsetRayOrigin(x2, n2, x2_to_l), x2_to_l, false}, escape_hit);
-                    valid = valid && reachesLight(light, did_hit, escape_hit); 
-
-                    if (valid) {
-                        // Fresnel transmission at each glass point
-                        // schlick's r0 is the same for ior and 1/ior, so the ratio direction doesn't matter.
-                        float T1 = 1.0f - schlick(fabsf(dot(-1.0f * to_x1, n1)), ior);
-                        float T2 = 1.0f - schlick(fabsf(dot(normalize(x2_to_l), n2)), ior);
-
-                        Light l_u, l_v;
-                        float delta = 1e-3f;
-                        shiftLight(light, l_u, l_v, delta);
-                        // same points, tilted sun: only the last vertex's two errors become non-zero
-                        float errors_l_u[MNEE_DIM], errors_l_v[MNEE_DIM] = {};
-                        getGlassErrors(ior, h.p, l_u, path, errors_l_u);
-                        getGlassErrors(ior, h.p, l_v, path, errors_l_v);
-
-                        float J[MNEE_DIM][MNEE_DIM] = {};
-                        glassErrorJacobian(ior, h.p, light, path, J, errors);
-
-                        float rhs[MNEE_DIM] = {};
-                        for(int i = 0; i < MNEE_DIM; i++)
-                            rhs[i] = -(errors_l_u[i] - errors[i]) / delta;
-
-                        float dX_u[MNEE_DIM];
-                        solve4(J, rhs, 2*path.count, dX_u);
-
-                        for(int i = 0; i < MNEE_DIM; i++)
-                            rhs[i] = -(errors_l_v[i] - errors[i]) / delta;
-
-                        float dX_v[MNEE_DIM];
-                        solve4(J, rhs, 2*path.count, dX_v);
-
-                        float M[2][2] = {{dX_u[0], dX_v[0]}, {dX_u[1], dX_v[1]}};
-
-                        float G = fabsf(M[0][0] * M[1][1] - M[0][1]*M[1][0]) * 
-                                    fabsf(dot(n1, -to_x1)) 
-                                    / dot(x1 - h.p, x1 - h.p);
-
-                        // the walk used the hero wavelength's ior, so only that lane can use this path
-                        float light_rad = lightRadiance(light, lamdas.x);
-                        radiance.x += 4.0f * throughput.x
-                                    * (h.mat->lambertian.albedo / PI)
-                                    * light_rad
-                                    * cos_b * T1 * T2 * G
-                                    / (light.pdf / number_of_lights);
-                    }
-                }
-            }
-            // otherwise x_b is in shadow
-            d = sampleSphere(rng);
-            if (dot(d, h.n) < 0.0f) d = -1.0f * d;
-            throughput *= 2.0f * h.mat->lambertian.albedo * dot(d, h.n);
-            ray.prev_was_diffuse = true;
-        }
-
-        ray.origin = offsetRayOrigin(h.p, h.n, d);
-        ray.dir    = d;
-    }
-    // convert accumulated 4-lane radiance to CIE XYZ at the end
+    int idx = py * width + px;
+    PathState path = paths[idx];
+    float4 lamdas = path.lamdas;
+    float4 radiance = path.radiance;
+       
     constexpr float CIE_Y_INTEGRAL = 106.856895f;
     const float spectral_norm = 1.0f / (4.0f * UNIFORM_DENSITY * CIE_Y_INTEGRAL);
     
@@ -506,23 +309,314 @@ __device__ float3 traceRadiance(Ray ray, RNG& rng, const DeviceBVH& bvh)
                 radiance.z * cmf2 + 
                 radiance.w * cmf3);
 
-    return xyz; // returns linear CIE XYZ
+    accum[idx] = accum[idx] + xyz;
 }
 
-__device__ float clamp(float d, float min, float max) {
-  const float t = d < min ? min : d;
-  return t > max ? max : t;
+
+__global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH bvh, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
+
+    int idx = queue[slot];
+    if (!paths[idx].alive) return; 
+
+    Hit h = hits[idx];
+    Ray ray = rays[idx];
+    PathState path = paths[idx];
+
+    RNG rng = path.rng;
+
+    float4 lamdas = path.lamdas;
+    float4 throughput = path.throughput;
+    float4 radiance = path.radiance;
+    const float prev_brdf_density = 1 / TWO_PI; // because we sample a constant hemisphere for bounces this is constant for now
+
+    if (h.obj_idx == -1) {
+        if(SUN_ENABLED) {
+            float w = 1;
+            if (ray.prev_was_diffuse) {
+                float light_density = light_pdf(ray.dir);
+                // if light_density = 0, then w = 1 so our radiance doesnt get affected
+                w = prev_brdf_density / (prev_brdf_density + light_density / number_of_lights);
+            }
+            float4 sky_rad = skyRadiance(ray.dir, lamdas);
+            radiance += throughput * sky_rad * w;
+        }
+        path.radiance = radiance;
+        path.rng = rng;
+        path.alive = false; // escaped -> dead
+        paths[idx] = path;
+        return;
+    }
+
+    float3 d;
+    // we hit glass
+    if (h.mat.type == MatType::Dielectric) {
+        // when dispersing we let go of the hero wavelength idea
+        // since all different wavelengths take different paths here
+        // we just focus on the hero
+        float ior = cauchy(lamdas.x);
+        // if we hit the front face, we are entering the glass, if not we are leaving the glass
+        // eta = n_from / n_to
+        float eta = h.front_face ? 1.0 / ior : ior;
+
+        float cos_t = fminf(dot(-1.0f * ray.dir, h.n), 1.0f);
+        float sin_t = sqrtf(1.0f - cos_t * cos_t);
+
+        bool tir = eta * sin_t > 1;
+
+        if(tir || schlick(cos_t, eta) > rng.next()) {
+            d = reflect(ray.dir, h.n);
+        }
+        else {
+            d = refract(ray.dir, h.n, eta);
+        }
+        throughput *= h.mat.dielectric.albedo;
+        ray.prev_was_diffuse = false;
+    }
+    // we hit metal
+    else if (h.mat.type == MatType::Metal) {
+        float n = getRefractiveIndex(h.mat.metal.metal, lamdas.x);
+        float k = getExtinctionIndex(h.mat.metal.metal, lamdas.x);
+        float r_0 = (powf(n-1, 2) + powf(k, 2)) / (powf(n+1, 2) + powf(k,2));
+
+        float cos_t = fminf(dot(-1.0f * ray.dir, h.n), 1.0f);
+        float reflectance = r_0 + (1-r_0) * powf((1-cos_t), 5);
+
+        d = reflect(ray.dir, h.n) + (h.mat.metal.roughness * sampleSphere(rng));
+        throughput *= reflectance;
+        ray.prev_was_diffuse = false;
+    }
+    else if (h.mat.type == MatType::Emissive) {
+        float cos_l = dot(h.n, -ray.dir);
+        if (h.front_face) { // only the emitting side
+            // Convert the mesh's area PDF to solid angle measure for this bounce hit
+            float pdf_light_sa = h.mat.emissive.pdf_area * (h.t * h.t) / cos_l;
+            
+            // Balance heuristic against the BSDF PDF that sampled this bounce ray
+            float mis_weight = 1;
+            if (ray.prev_was_diffuse) {
+                mis_weight = prev_brdf_density / (prev_brdf_density + pdf_light_sa / number_of_lights);
+            }
+            
+            radiance += throughput * emittedRadiance(h.mat.emissive, lamdas) * mis_weight;  
+        }
+        path.radiance = radiance;
+        path.rng = rng;
+        path.alive = false;
+        paths[idx] = path;
+        return;
+    }
+    // we hit other materials
+    else {
+        Light light = randomLight(rng, number_of_lights, bvh);
+        float3 l = lightDirFrom(light, h.p);
+        Ray light_block_ray = {offsetRayOrigin(h.p, h.n, l), l, false};
+        float n_dot_l = dot(l, h.n);
+        SeedPath seed = traceSeedPath(light_block_ray, light, bvh);
+        bool reached = seed.outcome == SeedOutcome::Reached;
+
+        // nothing in the way: regular NEE
+        if (reached && seed.count == 0 && n_dot_l > 0) {
+            float pdf_light_sa = lightPdfSolidAngle(light, h.p);
+            if (pdf_light_sa > 0.0f) { // 0 = we see the back of an area light
+                float mis_weight = 1.0f / (pdf_light_sa / number_of_lights + prev_brdf_density);
+
+                radiance += throughput
+                            * (h.mat.lambertian.albedo / PI)
+                            * lightRadiance(light, lamdas)
+                            * n_dot_l
+                            * mis_weight;
+            }
+        }
+        // only glass, we do MNEE seed.v[0 .. seed.count) is the straight line seed
+        else if (reached && seed.count > 1) {
+            float ior = cauchy(lamdas.x);
+            SeedPath path = seed; // the walk along points, seed is starting guess
+            bool converged = false;
+            float errors[MNEE_DIM] = {};
+
+            // Newton loop
+            for(int i = 0; i < MNEE_MAX_ITERATIONS; i++) {
+                getGlassErrors(ior, h.p, light, path, errors);
+                bool done = true;
+                for(int j = 0; j < 2 * path.count; j++) {
+                    if(fabsf(errors[j]) > MNEE_TOLERANCE) {
+                        done = false;
+                        break;
+                    }
+                }
+                if(done) {
+                    converged = true;
+                    break;
+                }
+            
+                float J[MNEE_DIM][MNEE_DIM] = {};
+                glassErrorJacobian(ior, h.p, light, path, J, errors);
+                float step[MNEE_DIM] = {};
+
+                float flipped[MNEE_DIM] = {};
+                for (int e = 0; e < MNEE_DIM; e++) {
+                    flipped[e] = -errors[e];
+                }
+                if(!solve4(J, flipped, 2 * path.count, step)) break;
+
+                for(int p = 0; p < path.count; p++) {
+                    Triangle triangle = path.v[p].tri;
+                    float3 s,t;
+                    tangentFrame(triangle.normal, s, t);
+                    float3 adjusted = path.v[p].p + step[2*p] * s + step[2*p + 1] * t;
+                    path.v[p].p = projectOntoPlane(triangle.normal, triangle.a, adjusted);
+                }
+
+            }
+
+            if(converged) {
+                const float3 x1 = path.v[0].p;
+                const float3 x2 = path.v[1].p;
+                const float3 n1 = path.v[0].tri.normal;
+                const float3 n2 = path.v[1].tri.normal;
+
+                // light really arrives along x_b to x1, not along l
+                float3 to_x1 = normalize(x1 - h.p);
+                float cos_b = dot(to_x1, h.n);
+
+                // the bent path must exist in the scene so ground hit to x1, x1 to x2, and x2 to the light    
+                bool valid = cos_b > 0
+                    && segmentReaches(bvh, offsetRayOrigin(h.p, h.n, to_x1), x1, path.v[0].obj_idx)
+                    && segmentReaches(bvh, offsetRayOrigin(x1, n1, x2 - x1), x2, path.v[1].obj_idx);
+
+                float3 x2_to_l;
+                    if(light.kind == LightType::Area) {
+                        x2_to_l = light.area.p - x2;
+                    } else {
+                        x2_to_l = l; // sun light just dir towards the sun
+                    }
+
+                Hit escape_hit;
+                bool did_hit = hitScene(bvh, Ray{offsetRayOrigin(x2, n2, x2_to_l), x2_to_l, false}, escape_hit);
+                valid = valid && reachesLight(light, did_hit, escape_hit); 
+
+                if (valid) {
+                    // Fresnel transmission at each glass point
+                    // schlick's r0 is the same for ior and 1/ior, so the ratio direction doesn't matter.
+                    float T1 = 1.0f - schlick(fabsf(dot(-1.0f * to_x1, n1)), ior);
+                    float T2 = 1.0f - schlick(fabsf(dot(normalize(x2_to_l), n2)), ior);
+
+                    Light l_u, l_v;
+                    float delta = 1e-3f;
+                    shiftLight(light, l_u, l_v, delta);
+                    // same points, tilted sun: only the last vertex's two errors become non-zero
+                    float errors_l_u[MNEE_DIM], errors_l_v[MNEE_DIM] = {};
+                    getGlassErrors(ior, h.p, l_u, path, errors_l_u);
+                    getGlassErrors(ior, h.p, l_v, path, errors_l_v);
+
+                    float J[MNEE_DIM][MNEE_DIM] = {};
+                    glassErrorJacobian(ior, h.p, light, path, J, errors);
+
+                    float rhs[MNEE_DIM] = {};
+                    for(int i = 0; i < MNEE_DIM; i++)
+                        rhs[i] = -(errors_l_u[i] - errors[i]) / delta;
+
+                    float dX_u[MNEE_DIM];
+                    solve4(J, rhs, 2*path.count, dX_u);
+
+                    for(int i = 0; i < MNEE_DIM; i++)
+                        rhs[i] = -(errors_l_v[i] - errors[i]) / delta;
+
+                    float dX_v[MNEE_DIM];
+                    solve4(J, rhs, 2*path.count, dX_v);
+
+                    float M[2][2] = {{dX_u[0], dX_v[0]}, {dX_u[1], dX_v[1]}};
+
+                    float G = fabsf(M[0][0] * M[1][1] - M[0][1]*M[1][0]) * 
+                                fabsf(dot(n1, -to_x1)) 
+                                / dot(x1 - h.p, x1 - h.p);
+
+                    // the walk used the hero wavelength's ior, so only that lane can use this path
+                    float light_rad = lightRadiance(light, lamdas.x);
+                    radiance.x += 4.0f * throughput.x
+                                * (h.mat.lambertian.albedo / PI)
+                                * light_rad
+                                * cos_b * T1 * T2 * G
+                                / (light.pdf / number_of_lights);
+                }
+            }
+        }
+        // otherwise x_b is in shadow
+        d = sampleSphere(rng);
+        if (dot(d, h.n) < 0.0f) d = -1.0f * d;
+        throughput *= 2.0f * h.mat.lambertian.albedo * dot(d, h.n);
+        ray.prev_was_diffuse = true;
+    }
+
+    ray.origin = offsetRayOrigin(h.p, h.n, d);
+    ray.dir    = d;
+
+    rays[idx] = ray;
+
+    path.rng = rng;
+    path.radiance = radiance;
+    path.throughput = throughput;
+    path.lamdas = lamdas;
+
+    paths[idx] = path;
 }
 
-__global__ void scene(unsigned char* img, int width, int height, DeviceBVH bvh, int spp) {
+__global__ void intersectMeshes(const Ray* rays, const PathState* paths, Hit* hits,
+                                DeviceBVH bvh, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
+
+    int idx = queue[slot];
+    if (!paths[idx].alive) return;   // path already ended, nothing to trace
+
+    Hit h;
+    if (!hitScene(bvh, rays[idx], h)) h.obj_idx = -1; // missed
+    hits[idx] = h;
+}
+
+__global__ void intersectSDF(const Ray* rays, const PathState* paths, Hit* hits,
+                                SDF sdf, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
+
+    int idx = queue[slot];
+    if (!paths[idx].alive) return;
+
+    Hit mesh = hits[idx];
+    Hit h = mesh;
+    Hit sdfHit;
+    if (hitScene(sdf, rays[idx], sdfHit)) {
+        // we hit the SDF, check if we had a mesh hit. if yes, check which sits in front
+        const bool meshHit = mesh.obj_idx != -1;
+        if (!meshHit || sdfHit.t <= mesh.t) {
+            h = sdfHit;
+        }
+    }
+    hits[idx] = h;
+}
+
+__global__ void compactQueue(const PathState* paths, const int* in, int inCount, int* out, int* outCount) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= inCount) return;
+
+    int idx = in[slot];
+    if (paths[idx].alive) out[atomicAdd(outCount, 1)] = idx;
+}
+
+
+__global__ void generatePrimaryRays(Ray* rays, PathState* paths, int* queue, int width, int height, int sampleIdx) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= width || py >= height) return;
 
-    RNG rng{ uint32_t(py) * uint32_t(width) + uint32_t(px) };
+    int idx = py * width + px;
+
+    // seed once, later kernels must store their advanced rng back into paths[idx].rng
+    RNG rng = sampleIdx == 0 ? RNG{ uint32_t(idx) } : paths[idx].rng;
 
     float aspect = float(width) / float(height);
-    float3 sum = {0.0f, 0.0f, 0.0f};
     const float3 worldUp = {0.0f, 1.0f, 0.0f};
 
     const float3 targetPos = {0.0f, 0.0f, 0.0f};
@@ -532,23 +626,42 @@ __global__ void scene(unsigned char* img, int width, int height, DeviceBVH bvh, 
     const float3 right = normalize(cross(forward, worldUp));
     const float3 up = cross(right, forward);
 
-    for (int s = 0; s < spp; ++s) {
-        float u = (px + rng.next()) / float(width);   // + jitter
-        float v = (py + rng.next()) / float(height);
-        Ray ray;
-        ray.origin = cameraPos;
-        ray.dir    = (u - 0.5f) * 2.0f * aspect * right + (0.5f - v) * 2.0f * up + forward;
-        sum = sum + traceRadiance(ray, rng, bvh);
-    }
+    float u = (px + rng.next()) / float(width); 
+    float v = (py + rng.next()) / float(height);
+    Ray ray;
+    ray.origin = cameraPos;
+    ray.dir    = normalize(
+        (u - 0.5f) * 2.0f * aspect * right 
+        +  (0.5f - v) * 2.0f * up + 
+        forward
+    );
 
-    float3 avg_xyz = sum / float(spp);
+    PathState path;
+    path.lamdas     = sampleHeroWavelength(rng);
+    path.radiance   = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    path.throughput = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    path.rng        = rng;
+    path.alive      = true;
+
+    rays[idx]  = ray;
+    paths[idx] = path;
+    queue[idx] = idx;
+}
+
+__global__ void createImage(unsigned char* img, float3* accum, int width, int height, int spp) {
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= width || py >= height) return;
+
+    int idx = py * width + px;
+    float3 avg_xyz = accum[idx] / float(spp);
 
     float3 rgb = XYZ_to_sRGB(avg_xyz);
 
-    int idx = 3 * (py * width + px);
-    img[idx + 0] = (unsigned char)(255.999f * clamp(rgb.x, 0.0, 1.0));
-    img[idx + 1] = (unsigned char)(255.999f * clamp(rgb.y, 0.0, 1.0));
-    img[idx + 2] = (unsigned char)(255.999f * clamp(rgb.z, 0.0, 1.0));
+    int out = 3 * idx; // byte offset, for img
+    img[out + 0] = (unsigned char)(255.999f * clamp(rgb.x, 0.0, 1.0));
+    img[out + 1] = (unsigned char)(255.999f * clamp(rgb.y, 0.0, 1.0));
+    img[out + 2] = (unsigned char)(255.999f * clamp(rgb.z, 0.0, 1.0));
 }
 
 void build_bvh(Renderer* r) {
@@ -577,17 +690,89 @@ Renderer* renderer_create(int w, int h) {
     r->block = dim3(BLOCK_SIZE, BLOCK_SIZE);
     r->grid  = dim3((w + BLOCK_SIZE-1) / BLOCK_SIZE, (h + BLOCK_SIZE-1) / BLOCK_SIZE);
     HIP_CHECK(hipMalloc(&r->d_img, size_t(w) * h * 3));
+    HIP_CHECK(hipMalloc(&r->d_rays,  size_t(w) * h * sizeof(Ray)));
+    HIP_CHECK(hipMalloc(&r->d_paths, size_t(w) * h * sizeof(PathState)));
+    HIP_CHECK(hipMalloc(&r->d_hits, size_t(w) * h * sizeof(Hit)));
+    HIP_CHECK(hipMalloc(&r->d_accum, size_t(w) * h * sizeof(float3)));
+    HIP_CHECK(hipMalloc(&r->d_aliveCount, sizeof(int)));
+    HIP_CHECK(hipMalloc(&r->d_queue, size_t(w) * h * sizeof(int)));
+    HIP_CHECK(hipMalloc(&r->d_queueSpare, size_t(w) * h * sizeof(int)));
+    r->scene.sdf.upload<fractalSDF>(FractalParams{
+        make_float3(0.0f, 8.0f, 13.0f),  // center
+        make_float3(32.0f, 10.0f, 3.0f), // bounding box
+        32.0f //scale
+    });
     return r;
 }
 
 void renderer_destroy(Renderer* r) {
     HIP_CHECK(hipFree(r->d_img));
+    HIP_CHECK(hipFree(r->d_rays));
+    HIP_CHECK(hipFree(r->d_paths));
+    HIP_CHECK(hipFree(r->d_hits));
+    HIP_CHECK(hipFree(r->d_accum))
+    HIP_CHECK(hipFree(r->d_aliveCount));
+    HIP_CHECK(hipFree(r->d_queue));
+    HIP_CHECK(hipFree(r->d_queueSpare));
     delete r;
 }
 
+const int QUEUE_BLOCK = 256;
+
+static dim3 queueGrid(int count) {
+    return dim3((count + QUEUE_BLOCK - 1) / QUEUE_BLOCK);
+}
+
+static bool compactAfter(int bounce) {
+    return bounce == 1 || bounce == 4 || bounce == 16;
+}
+
+static int compactLivePaths(Renderer* r, int*& queue, int*& spare, int count) {
+    int alive = 0;
+    HIP_CHECK(hipMemset(r->d_aliveCount, 0, sizeof(int)));
+    hipLaunchKernelGGL(compactQueue, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+        r->d_paths, queue, count, spare, r->d_aliveCount);
+    HIP_CHECK(hipMemcpy(&alive, r->d_aliveCount, sizeof(int), hipMemcpyDeviceToHost));
+    std::swap(queue, spare);
+    return alive;
+}
+
 void render(Renderer* r, std::vector<unsigned char> &pixels) {
-    //TODO Dont do mega kernel
-    hipLaunchKernelGGL(scene, r->grid, r->block, 0, 0, r->d_img, r->width, r->height, r->scene.manager.bvh, SPP);
+    HIP_CHECK(hipMemset(r->d_accum, 0, size_t(r->width) * r->height * sizeof(float3)));
+    for (int s = 0; s < SPP; s++) {
+        int* queue = r->d_queue;
+        int* spare = r->d_queueSpare;
+        int count = r->width * r->height;
+
+        // fresh camera ray + path state per pixel
+        hipLaunchKernelGGL(generatePrimaryRays, r->grid, r->block, 0, 0,
+            r->d_rays, r->d_paths, queue, r->width, r->height, s);
+
+        for (int bounce = 0; bounce < MAX_DEPTH && count > 0; bounce++) {
+            // intersect triangle
+            hipLaunchKernelGGL(intersectMeshes, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, queue, count);
+
+            hipLaunchKernelGGL(intersectSDF, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.sdf, queue, count);
+
+            // shade and bounce __global__ void shadeAndBounce(Ray* rays, const PathState* paths, Hit* hits, const DeviceBVH& bvh) {
+            hipLaunchKernelGGL(shadeAndBounce, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, queue, count);
+
+            if (compactAfter(bounce)) count = compactLivePaths(r, queue, spare, count);
+        }
+
+        // add this sample's radiance (as XYZ) into the sum buffer
+        hipLaunchKernelGGL(accumulateRadiance, r->grid, r->block, 0, 0,
+            r->d_paths, r->d_accum, r->width, r->height);
+    }
+
+    //  launch a kernel that turns sum / SPP into sRGB and writes d_img
+    hipLaunchKernelGGL(createImage, r->grid, r->block, 0, 0,
+        r->d_img, r->d_accum, r->width, r->height, SPP);
+
+    HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipDeviceSynchronize());
     HIP_CHECK(hipMemcpy(pixels.data(), r->d_img, pixels.size(), hipMemcpyDeviceToHost));

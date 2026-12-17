@@ -3,8 +3,15 @@
 
 // gpu
 const int BLOCK_SIZE = 32;
-const int SPP = 4096;
+const int SPP = 1024;
 const short MAX_PTR_COUNT = 64;
+
+// path tracing and raymarching
+const int MAX_DEPTH = 16;
+const int RAYMARCHING_DEPTH = 128;
+// SDF hit threshold, march start distance and ray spawn offset all scale off this.
+const float SURFACE_EPSILON = 1e-4f;
+const float TOO_FAR_AWAY = 1000.0;
 
 // rendering
 const float MIN_WAVELENGTH_NM = 360;
