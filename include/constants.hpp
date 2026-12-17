@@ -3,9 +3,12 @@
 
 // gpu
 const int BLOCK_SIZE = 32;
-const int SPP = 2048;
+const int SPP = 1024;
 const short MAX_PTR_COUNT = 64;
-const int MAX_DEPTH = 64;
+
+// path tracing and raymarching
+const int MAX_DEPTH = 16;
+const int RAYMARCHING_DEPTH = 128;
 
 // rendering
 const float MIN_WAVELENGTH_NM = 360;
@@ -60,5 +63,6 @@ constexpr float COEF_C2 = static_cast<float>((PLANCKS * SPEED_OF_LIGHT) / BOLTZM
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 const float EPSILON = 1e-5;
+const float TOO_FAR_AWAY = 1000.0;
 
 #endif

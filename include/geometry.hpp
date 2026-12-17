@@ -6,7 +6,8 @@
 #include <constants.hpp>
 
 __host__ __device__ inline float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-__host__ __device__ inline float3 normalize(float3 a) { return a / sqrtf(dot(a, a)); }
+__host__ inline float3 normalize(float3 a) { return a / sqrtf(dot(a, a)); }
+__device__ inline float3 normalize(float3 a) { return a * rsqrtf(dot(a, a)); } // rsqrtf should be faster but only exists on device so cpu needs the other one
 __host__ __device__ inline float3 cross(float3 a, float3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 
 // two unit vectors s, t perpendicular to the unit vector n and to each other

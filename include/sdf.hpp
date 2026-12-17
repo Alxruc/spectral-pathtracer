@@ -1,5 +1,26 @@
+#ifndef SDF_HPP
+#define SDF_HPP
+
 #include <hip/hip_runtime.h>
 #include <geometry.hpp>
+
+// General tetrahedron normal calculation from Inigo Quilez.
+// except HIP float3 values have no GLSL-style component swizzling
+template <auto EvalFunc>
+__device__ float3 generalNormal(float3 p, const void* data) {
+    const float h = 0.0001f;
+    const float2 k = make_float2(1.0f, -1.0f);
+
+    const float3 xyy = make_float3(k.x, k.y, k.y);
+    const float3 yyx = make_float3(k.y, k.y, k.x);
+    const float3 yxy = make_float3(k.y, k.x, k.y);
+    const float3 xxx = make_float3(k.x, k.x, k.x);
+
+    return normalize(xyy * EvalFunc(p + xyy * h, data) +
+                     yyx * EvalFunc(p + yyx * h, data) +
+                     yxy * EvalFunc(p + yxy * h, data) +
+                     xxx * EvalFunc(p + xxx * h, data));
+}
 
 // Helper kernel to grab device function pointers into host memory
 template <auto EvalFunc, auto NormalFunc = nullptr>
@@ -7,8 +28,12 @@ __global__ void fetchDeviceFnPtrsKernel(
     float  (**outEval)(float3, const void*),
     float3 (**outNormal)(float3, const void*)
 ) {
-    *outEval   = EvalFunc;
-    *outNormal = NormalFunc;
+    *outEval = EvalFunc;
+    if constexpr (std::is_same_v<decltype(NormalFunc), std::nullptr_t>) {
+        *outNormal = generalNormal<EvalFunc>;
+    } else {
+        *outNormal = NormalFunc;
+    }
 }
 
 struct SDF {
@@ -29,7 +54,8 @@ struct SDF {
     }
 
     // same idea as bvh, to let the CPU do the building
-    template <auto EvalFunc, auto NormalFunc, typename Params>
+    // in case we pass in no normal function we take the generic one
+    template <auto EvalFunc, auto NormalFunc = nullptr, typename Params>
     void upload(const Params& host_params) {
         free();
 
@@ -93,28 +119,40 @@ void swapFunction(SDF* d_sdf, const Params& params) {
 }
 
 
-// ## SDFs here ### //
+// ## Custom SDFs here ### //
 
-struct TorusParams { float majorR; float minorR; };
+struct TorusParams { float majorR; float minorR; float3 center; };
 
 // SDF and Normal function courtesy of Inigo Quilez
 __host__ __device__ float sdTorus( float3 p, const void* raw)
 {
-    // this function is normally for a torus on the XZ plane so this
-    // is just a quick and dirty swizzle for testing
-    const float y = p.y;
-    p.y = p.z;
-    p.z = y; 
-    
-    float majorR = static_cast<const TorusParams*>(raw)->majorR;
-    float minorR = static_cast<const TorusParams*>(raw)->minorR;
-    float2 q = float2(hypotf(p.x, p.z)-majorR, minorR);
-    return hypotf(q.x, q.y)-minorR;
+    // torus lying in the XY plane (axis = Z), then tilted 45 degrees around the X axis
+    const TorusParams* t = static_cast<const TorusParams*>(raw);
+    p = p - t->center;
+
+    constexpr float c = 0.70710678118f;
+    float3 local = float3(p.x, c * p.y + c * p.z, -c * p.y + c * p.z);
+
+    // q = (distance from the ring's center circle in-plane, height off the plane)
+    float2 q = float2(hypotf(local.x, local.y) - t->majorR, local.z);
+    return hypotf(q.x, q.y) - t->minorR;
 }
 
 __host__ __device__ float3 normalTorus( float3 pos, const void* raw)
 {
     float majorR = static_cast<const TorusParams*>(raw)->majorR;
     float minorR = static_cast<const TorusParams*>(raw)->minorR;
-    return normalize( pos*(dot(pos,pos)-minorR * minorR - majorR * majorR * float3(1.0,1.0,-1.0)));
+    pos = pos - static_cast<const TorusParams*>(raw)->center;
+
+    constexpr float c = 0.70710678118f;
+    float3 local = float3(pos.x, c * pos.y + c * pos.z, -c * pos.y + c * pos.z);
+    float3 localNormal = normalize(
+        local * (dot(local, local) - minorR * minorR - majorR * majorR *
+                 float3(1.0f, 1.0f, -1.0f)));
+
+    return float3(localNormal.x,
+                  c * localNormal.y - c * localNormal.z,
+                  c * localNormal.y + c * localNormal.z);
 }
+
+#endif

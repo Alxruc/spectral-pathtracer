@@ -12,6 +12,7 @@
 #include <wavelength.hpp>
 #include <light.hpp>
 #include <sdf.hpp>
+#include <raymarching.hpp>
 
 // temp tracking of number of lights in scene (including sun)
 // will transfer this to some better place soon
@@ -88,15 +89,13 @@ __device__ float3 offsetRayOrigin(float3 p, float3 n, float3 dir)
 
 
 __device__ float skyRadiance(float3 dir, float lamda) {
-    float3 d = normalize(dir);
-    float s = 0.5f * (d.y + 1.0f);
+    float s = 0.5f * (dir.y + 1.0f);
     float radiance = (1.0f - s) * 1.0f + s * 0.7f;
     return radiance * powf(NORMALIZATION_WAVELENGTH_NM / lamda, 4.0); // 550nm as baseline as human eye
 }
 
 __device__ float4 skyRadiance(float3 dir, float4 lambdas) {
-    float3 d = normalize(dir);
-    float s = 0.5f * (d.y + 1.0f);
+    float s = 0.5f * (dir.y + 1.0f);
     float base_radiance = (1.0f - s) * 1.0f + s * 0.7f;
 
     base_radiance *= 0.25f;
@@ -361,17 +360,16 @@ __global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH
         // eta = n_from / n_to
         float eta = h.front_face ? 1.0 / ior : ior;
 
-        float3  unit = normalize(ray.dir);
-        float cos_t = fminf(dot(-1.0f * unit, h.n), 1.0f);
+        float cos_t = fminf(dot(-1.0f * ray.dir, h.n), 1.0f);
         float sin_t = sqrtf(1.0f - cos_t * cos_t);
 
         bool tir = eta * sin_t > 1;
 
         if(tir || schlick(cos_t, eta) > rng.next()) {
-            d = reflect(unit, h.n);
+            d = reflect(ray.dir, h.n);
         }
         else {
-            d = refract(unit, h.n, eta);
+            d = refract(ray.dir, h.n, eta);
         }
         throughput *= h.mat.dielectric.albedo;
         ray.prev_was_diffuse = false;
@@ -382,11 +380,10 @@ __global__ void shadeAndBounce(Ray* rays, PathState* paths, Hit* hits, DeviceBVH
         float k = getExtinctionIndex(h.mat.metal.metal, lamdas.x);
         float r_0 = (powf(n-1, 2) + powf(k, 2)) / (powf(n+1, 2) + powf(k,2));
 
-        float3  unit = normalize(ray.dir);
-        float cos_t = fminf(dot(-1.0f * unit, h.n), 1.0f);
+        float cos_t = fminf(dot(-1.0f * ray.dir, h.n), 1.0f);
         float reflectance = r_0 + (1-r_0) * powf((1-cos_t), 5);
 
-        d = reflect(unit, h.n) + (h.mat.metal.roughness * sampleSphere(rng));
+        d = reflect(ray.dir, h.n) + (h.mat.metal.roughness * sampleSphere(rng));
         throughput *= reflectance;
         ray.prev_was_diffuse = false;
     }
@@ -579,6 +576,27 @@ __global__ void intersectMeshes(const Ray* rays, const PathState* paths, Hit* hi
     hits[idx] = h;
 }
 
+__global__ void intersectSDF(const Ray* rays, const PathState* paths, Hit* hits,
+                                SDF sdf, const int* queue, int count) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= count) return;
+
+    int idx = queue[slot];
+    if (!paths[idx].alive) return;
+
+    Hit mesh = hits[idx];
+    Hit h = mesh;
+    Hit sdfHit;
+    if (hitScene(sdf, rays[idx], sdfHit)) {
+        // we hit the SDF, check if we had a mesh hit. if yes, check which sits in front
+        const bool meshHit = mesh.obj_idx != -1;
+        if (!meshHit || sdfHit.t <= mesh.t) {
+            h = sdfHit;
+        }
+    }
+    hits[idx] = h;
+}
+
 __global__ void compactQueue(const PathState* paths, const int* in, int inCount, int* out, int* outCount) {
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= inCount) return;
@@ -612,7 +630,11 @@ __global__ void generatePrimaryRays(Ray* rays, PathState* paths, int* queue, int
     float v = (py + rng.next()) / float(height);
     Ray ray;
     ray.origin = cameraPos;
-    ray.dir    = (u - 0.5f) * 2.0f * aspect * right + (0.5f - v) * 2.0f * up + forward;
+    ray.dir    = normalize(
+        (u - 0.5f) * 2.0f * aspect * right 
+        +  (0.5f - v) * 2.0f * up + 
+        forward
+    );
 
     PathState path;
     path.lamdas     = sampleHeroWavelength(rng);
@@ -675,7 +697,7 @@ Renderer* renderer_create(int w, int h) {
     HIP_CHECK(hipMalloc(&r->d_aliveCount, sizeof(int)));
     HIP_CHECK(hipMalloc(&r->d_queue, size_t(w) * h * sizeof(int)));
     HIP_CHECK(hipMalloc(&r->d_queueSpare, size_t(w) * h * sizeof(int)));
-    r->scene.sdf.upload<sdTorus, normalTorus>(TorusParams{2.5f, 0.5f});
+    r->scene.sdf.upload<sdTorus, normalTorus>(TorusParams{0.45f, 0.15f, make_float3(-1.4f, -0.1f, 0.0f)});
     return r;
 }
 
@@ -727,7 +749,8 @@ void render(Renderer* r, std::vector<unsigned char> &pixels) {
             hipLaunchKernelGGL(intersectMeshes, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
                 r->d_rays, r->d_paths, r->d_hits, r->scene.manager.bvh, queue, count);
 
-            // TODO intersect SDF
+            hipLaunchKernelGGL(intersectSDF, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
+                r->d_rays, r->d_paths, r->d_hits, r->scene.sdf, queue, count);
 
             // shade and bounce __global__ void shadeAndBounce(Ray* rays, const PathState* paths, Hit* hits, const DeviceBVH& bvh) {
             hipLaunchKernelGGL(shadeAndBounce, queueGrid(count), dim3(QUEUE_BLOCK), 0, 0,
