@@ -30,6 +30,11 @@ __host__ __device__ inline float length_sq(const float3 a) {
     return a.x * a.x + a.y * a.y + a.z * a.z;
 }
 
+// GLSL mod() uses floored division (not C's truncated fmodf)
+__host__ __device__ inline float glslMod(float x, float y) {
+    return x - y * floorf(x / y);
+}
+
 struct Triangle {
     float3 a, b, c;
     float3 normal;

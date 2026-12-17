@@ -9,6 +9,9 @@ const short MAX_PTR_COUNT = 64;
 // path tracing and raymarching
 const int MAX_DEPTH = 16;
 const int RAYMARCHING_DEPTH = 128;
+// SDF hit threshold, march start distance and ray spawn offset all scale off this.
+const float SURFACE_EPSILON = 1e-4f;
+const float TOO_FAR_AWAY = 1000.0;
 
 // rendering
 const float MIN_WAVELENGTH_NM = 360;
@@ -63,6 +66,5 @@ constexpr float COEF_C2 = static_cast<float>((PLANCKS * SPEED_OF_LIGHT) / BOLTZM
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 const float EPSILON = 1e-5;
-const float TOO_FAR_AWAY = 1000.0;
 
 #endif

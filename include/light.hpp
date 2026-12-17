@@ -78,6 +78,7 @@ __device__ Light randomLight(RNG& rng, int number_of_lights, const DeviceBVH& bv
         DirLight directional = sampleSunDisk(rng);
         return {.kind = LightType::Directional, .directional = directional, .pdf = ONE_OVER_OMEGA_SUN };
     }
+    
     AreaLight area = sampleLight(bvh, rng);
     return {.kind = LightType::Area, .area = area, .pdf = area.material->emissive.pdf_area};
 }

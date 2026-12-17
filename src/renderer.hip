@@ -83,8 +83,8 @@ __device__ bool hitScene(const DeviceBVH& bvh, const Ray& r, Hit& h)
 // it just left lies behind the ray and can't be hit again (works for either sign of n)
 __device__ float3 offsetRayOrigin(float3 p, float3 n, float3 dir)
 {
-    const float RAY_OFFSET = 1e-4f;
-    return dot(dir, n) > 0.0f ? p + RAY_OFFSET * n : p - RAY_OFFSET * n;
+    const float offset = 2.0f * SURFACE_EPSILON;
+    return dot(dir, n) > 0.0f ? p + offset * n : p - offset * n;
 }
 
 
@@ -697,7 +697,11 @@ Renderer* renderer_create(int w, int h) {
     HIP_CHECK(hipMalloc(&r->d_aliveCount, sizeof(int)));
     HIP_CHECK(hipMalloc(&r->d_queue, size_t(w) * h * sizeof(int)));
     HIP_CHECK(hipMalloc(&r->d_queueSpare, size_t(w) * h * sizeof(int)));
-    r->scene.sdf.upload<sdTorus, normalTorus>(TorusParams{0.45f, 0.15f, make_float3(-1.4f, -0.1f, 0.0f)});
+    r->scene.sdf.upload<fractalSDF>(FractalParams{
+        make_float3(0.0f, 8.0f, 13.0f),  // center
+        make_float3(32.0f, 10.0f, 3.0f), // bounding box
+        32.0f //scale
+    });
     return r;
 }
 

@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <geometry.hpp>
 
+
 // General tetrahedron normal calculation from Inigo Quilez.
 // except HIP float3 values have no GLSL-style component swizzling
 template <auto EvalFunc>
@@ -154,5 +155,45 @@ __host__ __device__ float3 normalTorus( float3 pos, const void* raw)
                   c * localNormal.y - c * localNormal.z,
                   c * localNormal.y + c * localNormal.z);
 }
+
+__host__ __device__ inline float sdBox(float3 p, float3 b) {
+    float3 q = make_float3(fabsf(p.x) - b.x, fabsf(p.y) - b.y, fabsf(p.z) - b.z);
+    float outside = sqrtf(fmaxf(q.x,0.f)*fmaxf(q.x,0.f) + fmaxf(q.y,0.f)*fmaxf(q.y,0.f) + fmaxf(q.z,0.f)*fmaxf(q.z,0.f));
+    return outside + fminf(fmaxf(q.x, fmaxf(q.y, q.z)), 0.0f);
+}
+
+
+struct FractalParams {float3 center; float3 bb; float scale; };
+
+__host__ __device__ float fractalSDF(float3 p0, const void* raw) {
+    const FractalParams* f = static_cast<const FractalParams*>(raw);
+    float3 rel = p0 - f->center;
+    float bound = sdBox(rel, f->bb);
+
+    // evaluate the fractal in shrunk space, rescale the distance afterwards
+    float3 local = rel / f->scale + make_float3(1.0f, 0.0f, 0.0f);
+    float4 p = make_float4(local.x, local.y, local.z, 1.0f);
+
+    for (int i = 0; i < 8; i++) {
+        p.x = glslMod(p.x - 1.0f, 2.0f) - 1.0f;
+        p.y = glslMod(p.y - 1.0f, 2.0f) - 1.0f;
+        p.z = glslMod(p.z - 1.0f, 2.0f) - 1.0f;
+
+        float dotXYZ = p.x * p.x + p.y * p.y + p.z * p.z;
+        float scale = 1.2f / fmaxf(dotXYZ, 1e-12f);
+
+        p.x *= scale;
+        p.y *= scale;
+        p.z *= scale;
+        p.w *= scale;
+    }
+
+    float dist = fabsf(p.x / p.w) * 0.25f * f->scale;
+    float d = fmaxf(dist, bound);
+
+    return d;
+}
+
+
 
 #endif
